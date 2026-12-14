@@ -6,6 +6,8 @@ Trigger via:
   - Apple Shortcuts -> Run Pythonista Script (with sys.argv payload)
   - Console:  import bot_wrapper; bot_wrapper.run_bot(["rag", "your query"])
 """
+
+from __future__ import annotations
 import json
 import math
 import os
