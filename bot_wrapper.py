@@ -1,0 +1,332 @@
+"""
+bot_wrapper.py — Pythonista on-demand dispatcher for MC-RAG over SQLite/FTS5.
+
+Trigger via:
+  - pythonista3://.../bot_wrapper.py?argv=rag&argv=How%20do%20ETag%20headers%20help
+  - Apple Shortcuts -> Run Pythonista Script (with sys.argv payload)
+  - Console:  import bot_wrapper; bot_wrapper.run_bot(["rag", "your query"])
+"""
+import json
+import math
+import os
+import random
+import re
+import sqlite3
+import sys
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+# --- Configuration (tune per device) ---
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+RAG_DB_PATH = "mc_rag_domains.db"          # persistent, not :memory:
+STATE_DB_PATH = "bot_state.db"
+OLLAMA_SCORE_EVERY = 3                     # only hit LLM every N steps
+DEFAULT_MODEL = "llama3.2:3b"
+
+# --- RAG Store (unchanged semantics, but bounded cache) ---
+@dataclass
+class Chunk:
+    chunk_id: int
+    domain: str
+    source: str
+    text: str
+
+class DomainSQLiteStore:
+    DOMAINS = ("network", "security", "systems", "notes")
+
+    def __init__(self, db_path: str | None = None):
+        self.db_path = db_path or RAG_DB_PATH  # resolve at call time so bw.RAG_DB_PATH can be patched
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA cache_size=-4000;")  # ~4 MB page cache
+        self._init_partitions()
+
+    def _init_partitions(self):
+        with self.conn:
+            for dom in self.DOMAINS:
+                self.conn.execute(
+                    f"""CREATE TABLE IF NOT EXISTS chunks_{dom} (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL,
+                        text TEXT NOT NULL);"""
+                )
+                self.conn.execute(
+                    f"""CREATE VIRTUAL TABLE IF NOT EXISTS fts_{dom}
+                        USING fts5(text, content='chunks_{dom}', content_rowid='id');"""
+                )
+                self.conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS trg_{dom}_ai
+                        AFTER INSERT ON chunks_{dom} BEGIN
+                        INSERT INTO fts_{dom}(rowid, text) VALUES (new.id, new.text);
+                    END;"""
+                )
+
+    def add_chunk(self, domain: str, source: str, text: str):
+        if domain not in self.DOMAINS:
+            raise ValueError(f"Unknown domain: {domain}")
+        with self.conn:
+            self.conn.execute(
+                f"INSERT INTO chunks_{domain} (source, text) VALUES (?, ?);",
+                (source, text.strip()),
+            )
+
+    @staticmethod
+    def _sanitize(query: str) -> str:
+        tokens = re.findall(r"[A-Za-z0-9_]+", query)
+        return " OR ".join(f'"{t}"' for t in tokens[:8])
+
+    def search_domain(self, domain: str, query: str, limit: int = 8) -> list[Chunk]:
+        fts_q = self._sanitize(query)
+        if not fts_q:
+            rows = self.conn.execute(
+                f"SELECT id, source, text FROM chunks_{domain} ORDER BY id DESC LIMIT ?;",
+                (limit,),
+            ).fetchall()
+            return [Chunk(r[0], domain, r[1], r[2]) for r in rows]
+        rows = self.conn.execute(
+            f"""SELECT c.id, c.source, c.text
+                FROM fts_{domain} f JOIN chunks_{domain} c ON c.id = f.rowid
+                WHERE fts_{domain} MATCH ? ORDER BY bm25(fts_{domain}) LIMIT ?;""",
+            (fts_q, limit),
+        ).fetchall()
+        if not rows:
+            rows = self.conn.execute(
+                f"SELECT id, source, text FROM chunks_{domain} LIMIT ?;", (limit,)
+            ).fetchall()
+        return [Chunk(r[0], domain, r[1], r[2]) for r in rows]
+
+    def stats(self) -> dict:
+        out = {}
+        for dom in self.DOMAINS:
+            n = self.conn.execute(f"SELECT COUNT(*) FROM chunks_{dom};").fetchone()[0]
+            out[dom] = n
+        return out
+
+# --- Router ---
+DOMAIN_KEYWORDS = {
+    "network": {"http", "etag", "cache", "tcp", "socket", "dns", "header", "status", "proxy", "latency"},
+    "security": {"cve", "sandbox", "syscall", "auth", "token", "advisory", "exploit", "isolation", "audit"},
+    "systems": {"sqlite", "mmap", "ram", "disk", "thread", "queue", "process", "kernel", "buffer", "storage",
+                "frost", "depth", "footing", "permit", "sq", "ft", "cassette", "weight", "load", "pier", "foundation"},
+    "notes": {"todo", "idea", "summary", "log", "draft", "note", "experiment", "session",
+              "cost", "capital", "region", "carbon", "black", "bench", "mix", "cement", "adu", "addition", "shed"},
+}
+
+def route_query(query: str, top_k: int = 2) -> list[tuple[str, float]]:
+    words = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    scored = []
+    for dom, kw in DOMAIN_KEYWORDS.items():
+        score = 0.25 + float(len(words & kw))
+        scored.append((dom, score))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:top_k]
+
+# --- Ollama (with hard timeout, swallow errors) ---
+def ollama_chat(model: str, prompt: str, timeout: float = 8.0) -> str | None:
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {"temperature": 0.2},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("message", {}).get("content", "").strip()
+    except Exception:
+        return None
+
+def lexical_score(query: str, chunks: list[Chunk]) -> float:
+    if not chunks:
+        return 0.0
+    q_terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    joined = "\n---\n".join(f"[{c.domain}:{c.source}] {c.text[:400]}" for c in chunks)
+    corpus_terms = set(re.findall(r"[a-z0-9_]+", joined.lower()))
+    coverage = len(q_terms & corpus_terms) / max(1, len(q_terms))
+    diversity = len({(c.domain, c.source) for c in chunks}) / max(1, len(chunks))
+    return round(0.75 * coverage + 0.25 * diversity, 4)
+
+def score_evidence_set(query: str, chunks: list[Chunk], model: str, use_llm: bool) -> float:
+    if not chunks:
+        return 0.0
+    if not use_llm:
+        return lexical_score(query, chunks)
+    joined = "\n---\n".join(f"[{c.domain}:{c.source}] {c.text[:400]}" for c in chunks)
+    reply = ollama_chat(
+        model,
+        f"Rate 0.0-1.0 how completely these snippets answer the query. "
+        f"Reply with ONLY a number.\n\nQuery: {query}\n\nSnippets:\n{joined}",
+    )
+    if reply:
+        m = re.search(r"\b(0(?:\.\d+)?|1(?:\.0+)?)\b", reply)
+        if m:
+            return max(0.0, min(1.0, float(m.group(1))))
+    return lexical_score(query, chunks)
+
+# --- MCMC retrieval (LLM scoring gated to save cycles) ---
+def mcmc_retrieve(
+    store: DomainSQLiteStore,
+    query: str,
+    model: str = DEFAULT_MODEL,
+    steps: int = 6,
+    subset_size: int = 3,
+    temp_start: float = 0.4,
+    temp_end: float = 0.05,
+    seed: int = 42,
+) -> tuple[list[Chunk], float]:
+    rng = random.Random(seed)
+    routed = [d for d, _ in route_query(query, top_k=2)]
+
+    pool, seen = [], set()
+    q_tokens = re.findall(r"[a-z0-9_]+", query.lower())
+    for dom in routed:
+        for c in store.search_domain(dom, query, limit=8):
+            k = (c.domain, c.chunk_id)
+            if k not in seen:
+                seen.add(k); pool.append(c)
+    if not pool:
+        return [], 0.0
+
+    current = rng.sample(pool, min(subset_size, len(pool)))
+    # Always score initial with LLM if possible
+    current_score = score_evidence_set(query, current, model, use_llm=True)
+    best, best_score = list(current), current_score
+
+    for step in range(steps):
+        frac = step / max(1, steps - 1)
+        temp = max(1e-3, temp_start * ((temp_end / temp_start) ** frac))
+
+        if step % 3 == 2 and q_tokens:
+            sub = " ".join(rng.sample(q_tokens, min(2, len(q_tokens))))
+            dom = rng.choice(routed)
+            for c in store.search_domain(dom, sub, limit=4):
+                k = (c.domain, c.chunk_id)
+                if k not in seen:
+                    seen.add(k); pool.append(c)
+
+        candidate = list(current)
+        if len(pool) > 1 and candidate:
+            idx = rng.randrange(len(candidate))
+            in_use = {(x.domain, x.chunk_id) for x in candidate}
+            alts = [c for c in pool if (c.domain, c.chunk_id) not in in_use]
+            if alts:
+                candidate[idx] = rng.choice(alts)
+
+        use_llm = (step % OLLAMA_SCORE_EVERY == 0) or (step == steps - 1)
+        cand_score = score_evidence_set(query, candidate, model, use_llm=use_llm)
+        delta = cand_score - current_score
+
+        if delta >= 0 or rng.random() < math.exp(delta / temp):
+            current, current_score = candidate, cand_score
+            if current_score > best_score:
+                best, best_score = list(current), current_score
+
+    return best, best_score
+
+def synthesize(query: str, evidence: list[Chunk], score: float, model: str) -> str:
+    if not evidence:
+        return "[no evidence retrieved]"
+    ctx = "\n".join(f"[{c.domain}/{c.source}] {c.text}" for c in evidence)
+    reply = ollama_chat(
+        model,
+        f"Answer concisely using ONLY the evidence.\n\n"
+        f"Evidence (score={score}):\n{ctx}\n\nQuestion: {query}",
+        timeout=20.0,
+    )
+    return reply or f"[Fallback | score={score}]\n{ctx}"
+
+# --- Bot state log ---
+def get_state_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(STATE_DB_PATH)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS bot_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            command TEXT NOT NULL,
+            target TEXT NOT NULL,
+            status TEXT NOT NULL,
+            detail TEXT NOT NULL);"""
+    )
+    return conn
+
+def log_run(command: str, target: str, status: str, detail: str):
+    conn = get_state_db()
+    with conn:
+        conn.execute(
+            "INSERT INTO bot_runs (ts, command, target, status, detail) VALUES (?, ?, ?, ?, ?);",
+            (time.time(), command, target, status, detail[:2000]),
+        )
+    conn.close()
+
+# --- Command handlers ---
+def cmd_rag(query: str) -> str:
+    if not query:
+        return "Usage: rag <query>"
+    store = DomainSQLiteStore()
+    evidence, score = mcmc_retrieve(store, query)
+    return synthesize(query, evidence, score, DEFAULT_MODEL)
+
+def cmd_ingest(args: str) -> str:
+    """ingest <domain> <source> <text...>"""
+    parts = args.split(None, 2)
+    if len(parts) < 3:
+        return "Usage: ingest <domain> <source> <text>"
+    dom, src, text = parts
+    store = DomainSQLiteStore()
+    store.add_chunk(dom, src, text)
+    return f"stored in {dom}/{src} ({len(text)} chars)"
+
+def cmd_stats(_: str = "") -> str:
+    store = DomainSQLiteStore()
+    return json.dumps(store.stats(), indent=2)
+
+def cmd_history(_: str = "") -> str:
+    conn = get_state_db()
+    rows = conn.execute(
+        "SELECT id, command, target, status, detail FROM bot_runs ORDER BY id DESC LIMIT 5;"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        return "No runs yet."
+    return "\n".join(f"#{r[0]} [{r[1]}] {r[2][:40]} -> {r[3]}: {r[4][:120]}" for r in rows)
+
+HANDLERS = {
+    "rag": cmd_rag,
+    "ingest": cmd_ingest,
+    "stats": cmd_stats,
+    "history": cmd_history,
+}
+
+def run_bot(args: list[str]) -> str:
+    cmd = args[0] if args else "history"
+    target = " ".join(args[1:]) if len(args) > 1 else ""
+    handler = HANDLERS.get(cmd)
+    if not handler:
+        msg = f"Unknown '{cmd}'. Try: {', '.join(HANDLERS)}"
+        log_run(cmd, target, "error", msg)
+        return msg
+    try:
+        out = handler(target)
+        log_run(cmd, target, "ok", out)
+        return out
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        log_run(cmd, target, "error", err)
+        return err
+
+if __name__ == "__main__":
+    # Pythonista URL scheme passes ?argv=...&argv=...
+    # Direct sys.argv works too.
+    if len(sys.argv) > 1:
+        print(run_bot(sys.argv[1:]))
+    else:
+        print(run_bot(["history"]))
