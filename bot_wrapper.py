@@ -301,11 +301,56 @@ def cmd_history(_: str = "") -> str:
         return "No runs yet."
     return "\n".join(f"#{r[0]} [{r[1]}] {r[2][:40]} -> {r[3]}: {r[4][:120]}" for r in rows)
 
+def cmd_github(args: str) -> str:
+    """github <owner/repo> [path] — pull package files and ingest deps"""
+    parts = args.split()
+    if not parts:
+        return "Usage: github <owner/repo> [path]"
+    owner_repo = parts[0]
+    path = parts[1] if len(parts) > 1 else ""
+    try:
+        owner, repo = owner_repo.split("/", 1)
+    except ValueError:
+        return "Need owner/repo"
+    candidates = [
+        "requirements.txt", "package.json", "pyproject.toml",
+        "Pipfile", "setup.py", "Cargo.toml", "go.mod"
+    ]
+    if path:
+        candidates = [path]
+    store = DomainSQLiteStore()
+    ingested = []
+    for fname in candidates:
+        url = f"https://raw.githubusercontent.com/{owner}/{repo}/main/{fname}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                text = r.read().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        deps = []
+        if fname == "package.json":
+            try:
+                data = json.loads(text)
+                deps = list((data.get("dependencies") or {}).keys()) + list((data.get("devDependencies") or {}).keys())
+            except Exception:
+                deps = []
+        elif fname in ("requirements.txt", "Pipfile"):
+            deps = [line.split("==")[0].split(">=")[0].strip()
+                    for line in text.splitlines()
+                    if line.strip() and not line.startswith("#")]
+        else:
+            deps = [fname]
+        chunk = f"{owner}/{repo} needs: {', '.join(deps[:30])}" if deps else text[:500]
+        store.add_chunk("systems", f"gh:{owner}/{repo}:{fname}", chunk)
+        ingested.append(fname)
+    return f"ingested {ingested or 'nothing'} from {owner_repo}"
+
 HANDLERS = {
     "rag": cmd_rag,
     "ingest": cmd_ingest,
     "stats": cmd_stats,
     "history": cmd_history,
+    "github": cmd_github,
 }
 
 def run_bot(args: list[str]) -> str:
