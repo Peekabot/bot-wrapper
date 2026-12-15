@@ -269,12 +269,39 @@ def log_run(command: str, target: str, status: str, detail: str):
         )
     conn.close()
 
+# --- External search fallback (Wikipedia) ---
+def wiki_search(query: str) -> str | None:
+    url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+        "action": "query",
+        "list": "search",
+        "srsearch": query,
+        "format": "json",
+        "srlimit": 1,
+    })
+    req = urllib.request.Request(url, headers={"User-Agent": "bot-wrapper/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode())
+        hits = data.get("query", {}).get("search", [])
+        if hits:
+            snippet = re.sub(r"<[^>]+>", "", hits[0]["snippet"])
+            return snippet.strip()[:400]
+    except Exception:
+        pass
+    return None
+
 # --- Command handlers ---
 def cmd_rag(query: str) -> str:
     if not query:
         return "Usage: rag <query>"
     store = DomainSQLiteStore()
     evidence, score = mcmc_retrieve(store, query)
+    if not evidence:
+        snippet = wiki_search(query)
+        if snippet:
+            store.add_chunk("notes", "wiki:" + query[:40], snippet)
+            return f"[wiki fallback]\n{snippet}"
+        return "[no evidence retrieved]"
     return synthesize(query, evidence, score, DEFAULT_MODEL)
 
 def cmd_ingest(args: str) -> str:
