@@ -99,6 +99,35 @@ class DomainSQLiteStore:
             ).fetchall()
         return [Chunk(r[0], domain, r[1], r[2]) for r in rows]
 
+    def search_scored(self, domain: str, query: str, limit: int = 10) -> list[tuple[float, str, str, str]]:
+        """Raw FTS5 bm25 hits in one domain: (score, domain, source, snippet).
+
+        Unlike search_domain, this never falls back to unrelated rows: no match
+        means an empty list. Hostile characters are stripped by _sanitize.
+        """
+        if domain not in self.DOMAINS:
+            raise ValueError(f"Unknown domain: {domain}")
+        fts_q = self._sanitize(query)
+        if not fts_q:
+            return []
+        try:
+            rows = self.conn.execute(
+                f"""SELECT bm25(fts_{domain}), c.source,
+                           snippet(fts_{domain}, 0, '[', ']', '...', 16)
+                    FROM fts_{domain} f JOIN chunks_{domain} c ON c.id = f.rowid
+                    WHERE fts_{domain} MATCH ? ORDER BY bm25(fts_{domain}) LIMIT ?;""",
+                (fts_q, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Older SQLite without snippet(): fall back to the start of the text
+            rows = self.conn.execute(
+                f"""SELECT bm25(fts_{domain}), c.source, substr(c.text, 1, 120)
+                    FROM fts_{domain} f JOIN chunks_{domain} c ON c.id = f.rowid
+                    WHERE fts_{domain} MATCH ? ORDER BY bm25(fts_{domain}) LIMIT ?;""",
+                (fts_q, limit),
+            ).fetchall()
+        return [(float(r[0]), domain, r[1], " ".join(r[2].split())) for r in rows]
+
     def stats(self) -> dict:
         out = {}
         for dom in self.DOMAINS:
@@ -304,6 +333,25 @@ def cmd_rag(query: str) -> str:
         return "[no evidence retrieved]"
     return synthesize(query, evidence, score, DEFAULT_MODEL)
 
+def cmd_search(query: str, limit_per_domain: int = 10) -> str:
+    """search <query> - raw bm25 score and snippet for every domain."""
+    if not DomainSQLiteStore._sanitize(query):
+        return "Usage: search <query>"
+    store = DomainSQLiteStore()
+    hits = []
+    for dom in store.DOMAINS:  # every partition, not only the routed ones
+        hits.extend(store.search_scored(dom, query, limit=limit_per_domain))
+    routed = ", ".join(d for d, _ in route_query(query, top_k=2))
+    header = f"search: {query}\nrouter would pick: {routed}"
+    if not hits:
+        return header + "\nno matches in any domain"
+    hits.sort(key=lambda h: h[0])  # bm25: more negative = better, so ascending
+    lines = [header]
+    for score, dom, src, snip in hits:
+        lines.append(f"{score:7.2f}  {dom}/{src}  {snip}")
+    lines.append("legend: raw SQLite bm25 score; more negative = stronger match; [brackets] mark matched words")
+    return "\n".join(lines)
+
 def cmd_ingest(args: str) -> str:
     """ingest <domain> <source> <text...>"""
     parts = args.split(None, 2)
@@ -374,6 +422,7 @@ def cmd_github(args: str) -> str:
 
 HANDLERS = {
     "rag": cmd_rag,
+    "search": cmd_search,
     "ingest": cmd_ingest,
     "stats": cmd_stats,
     "history": cmd_history,

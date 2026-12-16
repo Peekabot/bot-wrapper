@@ -22,11 +22,20 @@ python3 bot_wrapper.py stats                       # chunk counts per partition
 python3 bot_wrapper.py rag "ADU cost per sq ft"    # ask a question
 python3 bot_wrapper.py ingest notes my_note "any text you want to find later"
 python3 bot_wrapper.py history                     # last 5 runs
+python3 bot_wrapper.py search "frost depth"        # raw bm25 scores, all domains
 ```
 
 Domains for `ingest`: network, security, systems, notes. The database (`mc_rag_domains.db`) is created in the folder you run from, so run commands from inside `bot-wrapper`.
 
 Seeding twice would duplicate chunks, so `seed_specs.sh` refuses if the database already has chunks. To start over: `rm mc_rag_domains.db bot_state.db`, then seed again (or `FORCE=1 sh seed_specs.sh`).
+
+## search: raw scores
+
+```sh
+python3 bot_wrapper.py search "frost depth"   # every domain, raw bm25 score + snippet
+```
+
+`search` looks in all four partitions (network, security, systems, notes), not only the two the router picks for `rag`. Each hit is one line: the raw SQLite `bm25` score to 2 decimals, `domain/source`, then a short excerpt with the matched words in [brackets]. Hits are sorted best first. In SQLite, bm25 scores are negative and **more negative means a stronger match**. The first lines show the query and which domains the router would have picked, so you can compare routing with what actually matched. Unlike `rag`, `search` does not fall back to unrelated rows: if nothing matches it says `no matches in any domain`. An empty query prints the usage line.
 
 ## Update
 
@@ -49,7 +58,7 @@ python3 bot_wrapper.py rag "cassette weight lb"
 ## Tests
 
 ```sh
-sh run_ladder.sh    # 8 test files, stops at the first failure
+sh run_ladder.sh    # 9 test files, stops at the first failure
 ```
 
 The LLM tests skip cleanly when Ollama is not running. Set `OLLAMA_URL` to point at an Ollama server if you have one.
