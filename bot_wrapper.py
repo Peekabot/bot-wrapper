@@ -76,8 +76,15 @@ class DomainSQLiteStore:
 
     @staticmethod
     def _sanitize(query: str) -> str:
-        tokens = re.findall(r"[A-Za-z0-9_]+", query)
-        return " OR ".join(f'"{t}"' for t in tokens[:8])
+        """Turn a plain-English question into a safe FTS5 OR query.
+
+        Drops question/filler words, then keeps at most 8 content words. Each
+        word is widened to its other forms and synonyms (deep -> depth,
+        square foot -> sq ft). Every term is wrapped in quotes, so FTS5
+        operators or punctuation in the query can never change the syntax.
+        """
+        terms = expand_query(query)
+        return " OR ".join(f'"{t}"' for t in terms)
 
     def search_domain(self, domain: str, query: str, limit: int = 8) -> list[Chunk]:
         fts_q = self._sanitize(query)
@@ -135,6 +142,96 @@ class DomainSQLiteStore:
             out[dom] = n
         return out
 
+
+# --- Plain-English query cleanup (used by search and rag) ---
+# Question and filler words. They appear in almost every note, so matching
+# them only adds noise ("a" once ranked the cassette note above the permit).
+STOPWORDS = frozenset("""
+    a an the this that these those there
+    i me my mine we our us you your it its
+    is are was were be been am do does did done
+    have has had can could should would will shall may might must need needs
+    how what whats which who whom whose why when where
+    of in on at to for from by with about into onto per as
+    and or but if then than so not no
+    go goes going get got much many any some please tell
+""".split())
+
+# Word forms that mean the same thing. Any word in a group also searches
+# for the other words in that group.
+WORD_FORMS = (
+    ("deep", "deeper", "deepest", "depth", "depths"),
+    ("heavy", "heavier", "heaviest", "weight", "weights", "weigh", "weighs"),
+    ("cost", "costs", "costing", "costed"),
+    ("permit", "permits", "permitted", "permitting"),
+    ("footing", "footings"),
+    ("foundation", "foundations"),
+    ("structure", "structures"),
+    ("addition", "additions"),
+)
+
+# Synonyms: a word on the left also searches for the words on the right.
+# Keep this short and add your own lines as you find misses.
+SYNONYMS = {
+    "price": ("cost",),
+    "prices": ("cost",),
+    "pricing": ("cost",),
+    "shed": ("accessory", "structure"),
+    "sheds": ("accessory", "structure"),
+    "garage": ("accessory", "structure"),
+    "garages": ("accessory", "structure"),
+    "footing": ("foundation",),
+    "footings": ("foundation",),
+    "foundation": ("footing",),
+    "foundations": ("footing",),
+}
+
+MAX_QUERY_TERMS = 8  # content words kept, counted AFTER stopwords are dropped
+
+_FORMS = {}
+for _group in WORD_FORMS:
+    for _w in _group:
+        _FORMS.setdefault(_w, set()).update(_group)
+
+
+def _tokens(query: str) -> list[str]:
+    # Drop apostrophes first so "what's" stays one word ("whats").
+    q = query.lower().replace("'", "").replace("\u2019", "")
+    return re.findall(r"[a-z0-9_]+", q)
+
+
+def query_terms(query: str) -> list[str]:
+    """Content words of a question, in order, at most MAX_QUERY_TERMS.
+
+    'square foot/feet' becomes 'sq ft'. If the question is nothing but
+    filler words, the original words are kept so the search still runs.
+    """
+    toks = _tokens(query)
+    merged = []
+    i = 0
+    while i < len(toks):
+        if toks[i] == "square" and i + 1 < len(toks) and toks[i + 1] in ("foot", "feet", "footage"):
+            merged.extend(("sq", "ft"))
+            i += 2
+            continue
+        merged.append(toks[i])
+        i += 1
+    content = [t for t in merged if t not in STOPWORDS]
+    if not content:
+        content = merged  # all filler: fall back to the original words
+    return content[:MAX_QUERY_TERMS]
+
+
+def expand_query(query: str) -> list[str]:
+    """query_terms plus their word forms and synonyms, no duplicates."""
+    out = []
+    for t in query_terms(query):
+        for v in [t] + sorted(_FORMS.get(t, ())) + list(SYNONYMS.get(t, ())):
+            for w in [v] + sorted(_FORMS.get(v, ())):
+                if w not in out:
+                    out.append(w)
+    return out
+
 # --- Router ---
 DOMAIN_KEYWORDS = {
     "network": {"http", "etag", "cache", "tcp", "socket", "dns", "header", "status", "proxy", "latency"},
@@ -146,7 +243,7 @@ DOMAIN_KEYWORDS = {
 }
 
 def route_query(query: str, top_k: int = 2) -> list[tuple[str, float]]:
-    words = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    words = set(expand_query(query))  # same cleanup as search: deep counts as depth
     scored = []
     for dom, kw in DOMAIN_KEYWORDS.items():
         score = 0.25 + float(len(words & kw))
@@ -217,7 +314,7 @@ def mcmc_retrieve(
     routed = [d for d, _ in route_query(query, top_k=2)]
 
     pool, seen = [], set()
-    q_tokens = re.findall(r"[a-z0-9_]+", query.lower())
+    q_tokens = query_terms(query)  # filler words would only pull in noise
     for dom in routed:
         for c in store.search_domain(dom, query, limit=8):
             k = (c.domain, c.chunk_id)

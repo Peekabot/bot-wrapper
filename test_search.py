@@ -18,6 +18,21 @@ _store.add_chunk("network", "etag_notes",
 _store.add_chunk("security", "sandbox_notes",
                  "A sandbox isolates untrusted code; audit every syscall it makes.")
 
+# The rest of the seed_specs.sh chunks, so plain-question tests see the same 7 notes
+_store.add_chunk("notes", "shed_benchmark",
+                 "12x16 Mohawk Valley shed costs $6,599. A 12x16 6x6 post-and-beam shell is about "
+                 "$1,985 raw materials (~$10 per sq ft) or $3,000-$4,500 dried in, roughly 4,000 lb total.")
+_store.add_chunk("systems", "permit_threshold",
+                 "Albany and Saratoga building permit threshold for detached accessory structures is 144 sq ft.")
+_store.add_chunk("systems", "cassette_weight",
+                 "Thin brick on mesh weighs about 8-10 lb per sq ft, so a 4x8 brick cassette is about "
+                 "250-350 lb. Never lift bare cement board; use a rigid framed cassette (cement board on "
+                 "stud frame). A raw brick pallet weighs 2,200-2,500 lb.")
+_store.add_chunk("notes", "carbon_black_mix",
+                 "Carbon-black cement supercapacitor bench mix: OPC plus 4-5% carbon black, 0.45 water-cement "
+                 "ratio, 2x2, 4x4 and 6x6 inch plates 3/8 inch thick, 1M KCl electrolyte, coffee-filter "
+                 "separator, 316 stainless mesh or graphite collectors, 1.0 V max per cell.")
+
 bw.RAG_DB_PATH = _tmp
 bw.STATE_DB_PATH = _tmp + ".state"
 # search must never touch the network; make the wiki fallback explode if called
@@ -78,7 +93,7 @@ def _():
         assert "OperationalError" not in out and "Error" not in out, f"{q!r} -> {out!r}"
         assert out.startswith("search:"), f"{q!r} -> {out!r}"
     n = _store.conn.execute("SELECT COUNT(*) FROM chunks_notes;").fetchone()[0]
-    assert n == 1, f"notes table damaged: {n} rows"
+    assert n == 3, f"notes table damaged: {n} rows"
 
 
 @test("search.no_match_message")
@@ -86,6 +101,75 @@ def _():
     out = bw.run_bot(["search", "zzzznotpresent"])
     assert "no matches in any domain" in out, f"expected no-match message, got: {out!r}"
     assert not _hit_lines(out), f"no-match should not list rows: {out!r}"
+
+
+@test("search.plain_question_permit_shed_ranks_permit_first")
+def _():
+    out = bw.run_bot(["search", "do I need a permit for a small shed"])
+    names = [ln.split()[1] for ln in _hit_lines(out)]
+    assert names and names[0] == "systems/permit_threshold", f"permit not first: {out}"
+    assert "systems/cassette_weight" not in names, f"filler word 'a' still matching: {out}"
+
+
+@test("search.deep_matches_depth")
+def _():
+    out = bw.run_bot(["search", "how deep does the frost go"])
+    lines = _hit_lines(out)
+    assert lines and lines[0].split()[1] == "systems/frost_depth", f"frost_depth not first: {out}"
+    assert "[depth]" in out, f"'deep' should match 'depth': {out}"
+    out = bw.run_bot(["search", "how deep should my footings be in albany"])
+    names = [ln.split()[1] for ln in _hit_lines(out)]
+    assert names and names[0] == "systems/frost_depth", out
+    assert "notes/shed_benchmark" not in names, f"filler word 'in' still matching: {out}"
+
+
+@test("search.square_foot_synonym")
+def _():
+    out = bw.run_bot(["search", "addition price per square foot"])
+    lines = _hit_lines(out)
+    assert lines and lines[0].split()[1] == "notes/capital_costs", f"capital_costs not first: {out}"
+    assert "[sq]" in out and "[ft]" in out, f"'square foot' should match 'sq ft': {out}"
+    assert "[cost]" in out, f"'price' should match 'cost': {out}"
+
+
+@test("search.all_stopword_query_does_not_crash")
+def _():
+    for q in ("what is the", "how do I", "what's it"):
+        out = bw.run_bot(["search", q])
+        assert out.startswith("search:"), f"{q!r} -> {out!r}"
+        assert "Error" not in out, f"{q!r} -> {out!r}"
+    assert bw.query_terms("what is the") == ["what", "is", "the"], bw.query_terms("what is the")
+
+
+@test("search.stopwords_do_not_use_up_the_term_cap")
+def _():
+    # 9 filler words before the real one: the old [:8] cap would have dropped 'frost'
+    q = "so how do I know what the is a frost"
+    assert bw.query_terms(q) == ["know", "frost"], bw.query_terms(q)
+    out = bw.run_bot(["search", q])
+    assert "systems/frost_depth" in out, out
+    many = "frost depth footing permit cost shed brick cassette carbon mix bench albany"
+    assert len(bw.query_terms(many)) == 8, bw.query_terms(many)
+
+
+@test("search.hostile_characters_still_safe_after_cleanup")
+def _():
+    for q in ['how "deep" OR (frost*)', "NEAR(deep footing)", "what's; DROP TABLE chunks_notes;--",
+              "deep-frost", "^how deep", "NOT deep"]:
+        out = bw.run_bot(["search", q])
+        assert out.startswith("search:"), f"{q!r} -> {out!r}"
+        assert "Error" not in out, f"{q!r} -> {out!r}"
+    n = _store.conn.execute("SELECT COUNT(*) FROM chunks_notes;").fetchone()[0]
+    assert n == 3, f"notes table damaged: {n} rows"
+    for t in bw.expand_query('x" OR "y deep'):
+        assert t.replace("_", "").isalnum(), f"unsafe term {t!r}"
+
+
+@test("search.rag_finds_local_note_for_deep_footings_question")
+def _():
+    bw.ollama_chat = lambda *a, **k: None
+    out = bw.run_bot(["rag", "how deep should my footings be in albany"])
+    assert "wiki fallback" not in out and "frost_depth" in out, f"rag missed local note: {out!r}"
 
 
 @test("search.rag_still_works")

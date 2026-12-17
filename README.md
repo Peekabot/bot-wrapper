@@ -37,6 +37,21 @@ python3 bot_wrapper.py search "frost depth"   # every domain, raw bm25 score + s
 
 `search` looks in all four partitions (network, security, systems, notes), not only the two the router picks for `rag`. Each hit is one line: the raw SQLite `bm25` score to 2 decimals, `domain/source`, then a short excerpt with the matched words in [brackets]. Hits are sorted best first. In SQLite, bm25 scores are negative and **more negative means a stronger match**. The first lines show the query and which domains the router would have picked, so you can compare routing with what actually matched. Unlike `rag`, `search` does not fall back to unrelated rows: if nothing matches it says `no matches in any domain`. An empty query prints the usage line.
 
+## Plain-English questions
+
+`search` and `rag` clean up a question before searching:
+
+1. **Filler words are dropped**: a, the, is, do, how, what, for, in, of, and so on. The list is `STOPWORDS` in `bot_wrapper.py`. The 8-word limit is applied after this, so filler words no longer push real words out.
+2. **Word forms are matched**: deep/deeper also looks for depth, heavy for weight, costs for cost, permits for permit, footing for footings. See `WORD_FORMS`.
+3. **A few synonyms are added**: square foot/feet becomes sq ft, price also looks for cost, shed and garage also look for accessory structure, and footing and foundation look for each other. See `SYNONYMS`.
+
+Both tables are short on purpose. Add a line when a question misses a note you expected. If a question is only filler words ("what is the"), the original words are searched so nothing crashes. Stored notes are not changed, so no reseed is needed after `git pull`.
+
+```sh
+python3 bot_wrapper.py search "do I need a permit for a small shed"   # permit_threshold first
+python3 bot_wrapper.py search "how deep does the frost go"            # matches depth
+```
+
 ## Update
 
 ```sh
